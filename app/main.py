@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import math
 import os
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from .mathcore import FP16_MAX
-from .schemas import HealthResponse, RetryLimits, TrainingRequest, TrainingResult
+from .replay import run_comparison
+from .schemas import (
+    CompareRequest,
+    CompareResult,
+    HealthResponse,
+    RetryLimits,
+    TrainingRequest,
+    TrainingResult,
+)
 from .training import (
     DEFAULT_RECOMPUTE_POINT_LIMIT,
     DEFAULT_REUSE_SEGMENT_LIMIT,
     run_drill,
+    run_drill_result,
 )
 from .worker import WorkerFailure
 
@@ -26,6 +37,34 @@ app = FastAPI(
         "samples actually retained."
     ),
 )
+
+
+def _sanitize(value: object) -> object:
+    """Recursively replace raw non-finite floats so error bodies stay JSON.
+
+    Pydantic's validation error ``input`` echoes whatever the client sent, and
+    Starlette renders with ``allow_nan=False``; a raw ``NaN`` in a rejected
+    record would otherwise crash the 422 response itself.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {key: _sanitize(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize(item) for item in value]
+    if isinstance(value, BaseException):
+        return str(value)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content=_sanitize({"detail": exc.errors()}),  # type: ignore[arg-type]
+    )
 
 
 def limits_from_env() -> RetryLimits:
@@ -60,7 +99,26 @@ def health() -> HealthResponse:
 )
 def train(request: TrainingRequest) -> TrainingResult:
     try:
-        return run_drill(request, limits_from_env())
+        if request.include_record:
+            result, record = run_drill(request, limits_from_env())
+            result.record = record
+        else:
+            result = run_drill_result(request, limits_from_env())
+    except WorkerFailure as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return result
+
+
+@app.post(
+    "/compare",
+    response_model=CompareResult,
+    summary="Replay an old record and locate the first numeric difference",
+)
+def compare(payload: CompareRequest) -> CompareResult:
+    try:
+        return run_comparison(payload, limits_from_env())
     except WorkerFailure as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:

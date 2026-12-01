@@ -29,6 +29,17 @@ from typing import Any, Sequence
 import numpy as np
 
 from .mathcore import momentum_update, sample_weighted_average
+from .records import (
+    ComparisonRecord,
+    FinalStateRecord,
+    ProcessRecord,
+    RoundRecord,
+    SegmentRecord,
+    encode_components,
+    input_summary,
+    record_request_digest,
+    stable_meta,
+)
 from .schemas import (
     CalibrationParameters,
     ProcessRoundReport,
@@ -335,10 +346,10 @@ def _forced_plan(execution: RoundExecution) -> RetryPlan:
 # ---------------------------------------------------------------------------
 # Update
 # ---------------------------------------------------------------------------
-def _apply_update(
-    request: TrainingRequest, execution: RoundExecution
-) -> tuple[list[float], list[float], list[float]]:
-    """Unscale this round's gradients, average by sample, apply momentum once."""
+def _averaged_gradient(
+    execution: RoundExecution,
+) -> np.ndarray:
+    """Unscale this round's FP16 gradients and average them by sample."""
     gradients: list[np.ndarray] = []
     sizes: list[int] = []
     for report in execution.reports:
@@ -351,14 +362,27 @@ def _apply_update(
                 raise ValueError("unscaled gradient is not finite")
             gradients.append(unscaled)
             sizes.append(int(segment["points"]))
-    gradient = sample_weighted_average(gradients, sizes)
-    parameters, momentum = momentum_update(
+    return sample_weighted_average(gradients, sizes)
+
+
+def _momentum_step(
+    gradient: np.ndarray, request: TrainingRequest
+) -> tuple[list[float], list[float]]:
+    return momentum_update(
         request.parameters.as_list(),
         request.momentum.as_list(),
         gradient,
         learning_rate=request.learning_rate,
         momentum_coefficient=request.momentum_coefficient,
     )
+
+
+def _apply_update(
+    request: TrainingRequest, execution: RoundExecution
+) -> tuple[list[float], list[float], list[float]]:
+    """Unscale this round's gradients, average by sample, apply momentum once."""
+    gradient = _averaged_gradient(execution)
+    parameters, momentum = _momentum_step(gradient, request)
     return parameters, momentum, gradient.tolist()
 
 
@@ -371,10 +395,119 @@ def _retry_scale(scale: float) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Record construction
+# ---------------------------------------------------------------------------
+def _round_decision(outcome: str) -> str:
+    """Normalised per-round decision used by record comparison."""
+    if outcome == "applied":
+        return "applied"
+    if outcome == "skipped_budget":
+        return "skipped"
+    return "discarded"
+
+
+def _round_record(
+    execution: RoundExecution, *, outcome: str
+) -> RoundRecord:
+    """Encode one executed round; discarded rounds are recorded too.
+
+    ``averaged_gradient`` is only meaningful for a round whose FP16 values are
+    all finite and which is allowed to update; for a discarded round it stays
+    ``None`` (the round may contain ``inf``/``NaN`` gradients which cannot be
+    averaged).  This keeps the record O(segments) and honest.
+    """
+    processes: list[ProcessRecord] = []
+    for report in execution.reports:
+        segments = [
+            SegmentRecord(
+                process_id=segment["process_id"],
+                segment_index=int(segment["segment_index"]),
+                points=int(segment["points"]),
+                mode=segment["mode"],
+                gradient_fp32=encode_components(segment["gradient_fp32"]),
+                scaled_fp16=encode_components(segment["scaled_fp16"]),
+                overflow=bool(segment["overflow"]),
+                overflow_components=list(segment["overflow_components"]),
+            )
+            for segment in report["segments"]
+        ]
+        segments.sort(key=lambda s: s.segment_index)
+        processes.append(
+            ProcessRecord(
+                process_id=report["process_id"],
+                overflowed=bool(report["overflow"]),
+                overflow_components=sorted(report["overflow_components"]),
+                segments=segments,
+            )
+        )
+    processes.sort(key=lambda p: p.process_id)
+    averaged = None
+    if not execution.overflowed:
+        averaged = encode_components(_averaged_gradient(execution))
+    return RoundRecord(
+        round=execution.round_number,
+        scale=float(execution.scale),
+        executed=True,
+        outcome=outcome,
+        discarded=outcome != "applied",
+        overflow_processes=sorted(execution.overflow_processes),
+        decision=_round_decision(outcome),
+        processes=processes,
+        averaged_gradient=averaged,
+    )
+
+
+def _skipped_round_record(retry_scale: float) -> RoundRecord:
+    """Record the retry that budget rules forbade from running.
+
+    Nothing was computed, so it carries no process/segment data; its decision
+    (``skipped``) and scale are still compared so a version that starts running
+    the retry cannot silently look identical.
+    """
+    return RoundRecord(
+        round=2,
+        scale=retry_scale,
+        executed=False,
+        outcome="skipped_budget",
+        discarded=True,
+        decision="skipped",
+        overflow_processes=[],
+        processes=[],
+        averaged_gradient=None,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> TrainingResult:
-    """Execute the two-process mixed-precision drill and return the outcome."""
+def run_drill(
+    request: TrainingRequest, fallback_limits: RetryLimits
+) -> tuple[TrainingResult, ComparisonRecord]:
+    """Execute the drill and return the response plus its comparison record."""
+    result, record = _run(request, fallback_limits, build_record=True)
+    assert record is not None
+    return result, record
+
+
+def run_drill_result(
+    request: TrainingRequest, fallback_limits: RetryLimits
+) -> TrainingResult:
+    """Execute the drill for a caller that does not need a comparison record.
+
+    Keeping the record optional means ``include_record=false`` adds no
+    per-segment encoding work on the hot path.
+    """
+    result, _ = _run(request, fallback_limits, build_record=False)
+    return result
+
+
+def _run(
+    request: TrainingRequest, fallback_limits: RetryLimits, *, build_record: bool
+) -> tuple[TrainingResult, ComparisonRecord | None]:
+    """Shared drill body: the response and, optionally, its record."""
+    limits = (
+        request.retry_limits if request.retry_limits is not None else fallback_limits
+    )
     limits = (
         request.retry_limits if request.retry_limits is not None else fallback_limits
     )
@@ -383,6 +516,7 @@ def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> Trainin
     original_step = request.step
     groups = request.processes
     rounds: list[RoundReport] = []
+    record_rounds: list[RoundRecord] = []
 
     def rolled_back(status: str) -> TrainingResult:
         return TrainingResult(
@@ -420,18 +554,32 @@ def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> Trainin
 
         if not first.overflowed:
             rounds.append(_round_report(first, outcome="applied", discarded=False))
-            return updated("updated", first)
+            if build_record:
+                record_rounds.append(_round_record(first, outcome="applied"))
+            return _finish(
+                request, limits, updated("updated", first), record_rounds, build_record
+            )
 
         # Either side overflowed: both sides discard this round's FP16 gradients.
         rounds.append(
             _round_report(first, outcome="discarded_overflow", discarded=True)
         )
+        if build_record:
+            record_rounds.append(_round_record(first, outcome="discarded_overflow"))
 
         plan, reuse_payload = plan_retry(first, limits)
         retry_scale = _retry_scale(first.scale)
         if not plan.within_budgets:
             rounds.append(_skipped_round(first, plan, retry_scale))
-            return rolled_back("rolled_back_retry_budget")
+            if build_record:
+                record_rounds.append(_skipped_round_record(retry_scale))
+            return _finish(
+                request,
+                limits,
+                rolled_back("rolled_back_retry_budget"),
+                record_rounds,
+                build_record,
+            )
 
         second = _execute_round(
             workers,
@@ -447,9 +595,66 @@ def run_drill(request: TrainingRequest, fallback_limits: RetryLimits) -> Trainin
                     second, outcome="rolled_back_overflow", discarded=True, plan=plan
                 )
             )
-            return rolled_back("rolled_back_overflow")
+            if build_record:
+                record_rounds.append(
+                    _round_record(second, outcome="rolled_back_overflow")
+                )
+            return _finish(
+                request,
+                limits,
+                rolled_back("rolled_back_overflow"),
+                record_rounds,
+                build_record,
+            )
 
         rounds.append(
             _round_report(second, outcome="applied", discarded=False, plan=plan)
         )
-        return updated("updated_after_retry", second)
+        if build_record:
+            record_rounds.append(_round_record(second, outcome="applied"))
+        return _finish(
+            request,
+            limits,
+            updated("updated_after_retry", second),
+            record_rounds,
+            build_record,
+        )
+
+
+def _finish(
+    request: TrainingRequest,
+    limits: RetryLimits,
+    result: TrainingResult,
+    rounds: list[RoundRecord],
+    build_record: bool,
+) -> tuple[TrainingResult, ComparisonRecord | None]:
+    if not build_record:
+        return result, None
+    summary = input_summary(
+        request,
+        reuse_limit=limits.reuse_segment_limit,
+        recompute_limit=limits.recompute_point_limit,
+    )
+    record = ComparisonRecord(
+        meta=stable_meta(
+            record_request_digest(summary),
+            origin="train",
+            extra=dict(request.record_meta or {}) or None,
+        ),
+        input=summary,
+        rounds=rounds,
+        final=FinalStateRecord(
+            status=result.status,
+            step=result.step,
+            parameters=result.parameters.as_list(),
+            momentum=result.momentum.as_list(),
+            gradient=(
+                encode_components(result.gradient.as_list())
+                if result.gradient is not None
+                else None
+            ),
+            applied_round=result.applied_round,
+            state_restored=result.state_restored,
+        ),
+    )
+    return result, record

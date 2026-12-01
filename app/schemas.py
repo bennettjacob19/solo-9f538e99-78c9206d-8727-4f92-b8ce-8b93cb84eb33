@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .records import ComparisonRecord
+
 FP32_MAX = 3.4028234663852886e38
 
 RoundOutcome = Literal[
@@ -175,6 +177,16 @@ class TrainingRequest(BaseModel):
         description="Optional per-request retry budgets; falls back to server "
         "configuration when omitted.",
     )
+    include_record: bool = Field(
+        default=False,
+        description="Attach a JSON comparison record to the result. The same "
+        "record can later be replayed by POST /compare.",
+    )
+    record_meta: dict[str, str] | None = Field(
+        default=None,
+        description="Optional caller tags copied verbatim into the record's "
+        "meta (e.g. a release tag for a before/after run).",
+    )
 
     @field_validator("scale")
     @classmethod
@@ -256,6 +268,72 @@ class TrainingResult(BaseModel):
     retry_limits: RetryLimits
     applied_round: int | None
     state_restored: bool
+    record: ComparisonRecord | None = Field(
+        default=None,
+        description="Present when the request set include_record=true. Holds "
+        "input digests and computed results for later replay comparison.",
+    )
+
+
+class CompareRequest(BaseModel):
+    """Replay an old record against the supplied request and compare them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record: ComparisonRecord = Field(
+        description="A record previously returned by /train (or /compare)."
+    )
+    request: TrainingRequest = Field(
+        description="Original request to replay. Must match the record's inputs."
+    )
+
+
+class GradientDifference(BaseModel):
+    process_id: str | None = None
+    segment_index: int | None = None
+    component: Literal["slope", "intercept"] | None = None
+    phase: Literal["gradient_fp32", "scaled_fp16", "averaged_gradient", "final_state"]
+    expected: float | int | bool | str | None = None
+    actual: float | int | bool | str | None = None
+
+
+class CompareRoundDifference(BaseModel):
+    round: int
+    phase: Literal[
+        "gradient_fp32",
+        "scaled_fp16",
+        "overflow",
+        "retention",
+        "decision",
+        "averaged_gradient",
+        "final_state",
+        "processes",
+        "segments",
+        "round_count",
+    ]
+    process_id: str | None = None
+    #: First differing segment in that round/phase (when applicable).
+    segment_index: int | None = None
+    component: Literal["slope", "intercept"] | None = None
+    expected: float | int | bool | str | None = None
+    actual: float | int | bool | str | None = None
+    #: Every differing gradient component, not just the first, so a triage call
+    #: does not need a second replay.  O(segments), not O(points).
+    gradient_differences: list[GradientDifference] = Field(default_factory=list)
+
+
+class CompareResult(BaseModel):
+    """Outcome of one record replay + comparison."""
+
+    match: bool
+    #: ``None`` when nothing could be compared (input mismatch or no rounds).
+    first_difference: CompareRoundDifference | None = None
+    #: Snapshot of the replay used for comparison, so callers can keep it.
+    replay_record: ComparisonRecord | None = None
+    reason: str | None = Field(
+        default=None,
+        description="Why a comparison did not run (e.g. input mismatch).",
+    )
 
 
 class HealthResponse(BaseModel):

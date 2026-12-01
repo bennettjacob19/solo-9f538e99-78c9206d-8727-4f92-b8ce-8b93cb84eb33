@@ -70,12 +70,12 @@ def budget_body() -> dict:
     return body
 
 
-def post(base_url: str | None, body: dict) -> dict:
+def post(base_url: str | None, path: str, body: dict) -> dict:
     if base_url:
         import urllib.request
 
         request = urllib.request.Request(
-            base_url.rstrip("/") + "/train",
+            base_url.rstrip("/") + path,
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -86,9 +86,17 @@ def post(base_url: str | None, body: dict) -> dict:
 
     from app.main import app
 
-    response = TestClient(app).post("/train", json=body)
+    response = TestClient(app).post(path, json=body)
     response.raise_for_status()
     return response.json()
+
+
+def train(base_url: str | None, body: dict) -> dict:
+    return post(base_url, "/train", body)
+
+
+def compare(base_url: str | None, record: dict, body: dict) -> dict:
+    return post(base_url, "/compare", {"record": record, "request": body})
 
 
 def summarize(name: str, result: dict) -> None:
@@ -118,6 +126,30 @@ def summarize(name: str, result: dict) -> None:
     )
 
 
+def record_replay(base_url: str | None) -> None:
+    """Generate a record from /train, then replay it via /compare."""
+    body = overflow_body()
+    print("\n=== record + replay (before/after rerun) ===")
+    trained = train(base_url, {**body, "include_record": True,
+                              "record_meta": {"release": "before"}})
+    record = trained["record"]
+    print(f"record: {len(json.dumps(record))} bytes, "
+          f"rounds={len(record['rounds'])}, "
+          f"segments={record['input']['segment_count']}, "
+          f"origin={record['meta']['origin']}")
+    print("  non-finite values are tagged:",
+          "Infinity" in json.dumps(record) or "NaN" in json.dumps(record))
+
+    same = compare(base_url, record, body)
+    print(f"  replay same inputs  -> match={same['match']}")
+
+    changed = json.loads(json.dumps(body))
+    changed["processes"][0]["segments"][0]["readings"][0] = 100.5
+    refused = compare(base_url, record, changed)
+    print(f"  replay changed input -> match={refused['match']} "
+          f"reason={refused['reason']}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=None, help="Running server; omit for in-process")
@@ -129,10 +161,12 @@ def main() -> None:
         ("single-side overflow with retry", overflow_body()),
         ("retry budget exceeded", budget_body()),
     ):
-        result = post(args.base_url, body)
+        result = train(args.base_url, body)
         summarize(name, result)
         if args.json:
             print(json.dumps(result, indent=2))
+
+    record_replay(args.base_url)
 
 
 if __name__ == "__main__":
